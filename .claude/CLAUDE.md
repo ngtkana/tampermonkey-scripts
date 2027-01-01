@@ -114,7 +114,8 @@ When comparing NN model to rule-based classifier:
 
 ## Tampermonkey Scripts
 
-- **nico-commons-content-tree.user.js**: Rule-based filtering (string matching)
+- **nico-commons-content-tree.user.js**: Embedded ML model, plus keyword rescue (`RESCUE_POSITIVE` / `RESCUE_NEGATIVE`) for titles the model rejects
+  - TSV columns: タイトル, 投稿者, URL, 判定 (モデル / キーワード), key, score, comments (last three are left blank for manual notes)
 - **sheer-reservelog-to-gcal-url.user.js**: Calendar event creation
 - When embedding ML model: update script to load `const MODEL` from model.js
 
