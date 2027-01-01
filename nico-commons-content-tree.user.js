@@ -1,12 +1,14 @@
 // ==UserScript==
 // @name         Nico Watch - Children TSV
 // @namespace    https://ngtkana.local/
-// @version      3.1.0
+// @version      3.2.0
 // @description  On nicovideo watch pages, fetch all child contents from the Commons tree API, filter likely utaite covers, then copy/download TSV.
 // @match        https://www.nicovideo.jp/watch/*
 // @grant        GM_xmlhttpRequest
-// @downloadURL  https://raw.githubusercontent.com/ngtkana/tampermonkey-scripts/main/nico-commons-content-tree.user.js
-// @updateURL    https://raw.githubusercontent.com/ngtkana/tampermonkey-scripts/main/nico-commons-content-tree.user.js
+// @grant        GM_setClipboard
+// @grant        GM_openInTab
+// @downloadURL  https://raw.githubusercontent.com/ngtkana/tampermonkey-scripts/master/nico-commons-content-tree.user.js
+// @updateURL    https://raw.githubusercontent.com/ngtkana/tampermonkey-scripts/master/nico-commons-content-tree.user.js
 // ==/UserScript==
 
 (() => {
@@ -18,6 +20,8 @@
   const DEFAULT_CHILDREN_DELAY_MS = 80;
   const DEFAULT_USERS_CHUNK_SIZE = 80;
   const DEFAULT_USERS_DELAY_MS = 60;
+
+  const NEW_SHEET_URL = "https://docs.google.com/spreadsheets/create";
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -133,6 +137,41 @@
     }
   }
 
+  // ============ キーワードによる救済 ============
+  // モデルが落としたタイトルのうち、歌っていることが表記から明らかなものを拾う。
+  // 合唱（音源を重ねた動画）・ニコ生の切り抜き・「◯人が歌う」は、dataset.json のラベルに合わせて拾わない。
+  // どちらも normalizeTitle（NFKC + 小文字化）後のタイトルに対して照合する。
+
+  const RESCUE_POSITIVE = [
+    /(歌|うた|唄)(って|った)/,
+    /(歌|うた|唄)(いました|い踊)/,
+    /(歌|うた|唄)わ(せて(いただ|頂)|した)/,
+    /歌&弾/,
+    /ハモって/,
+    /合唱して/,
+    /カラオケして/,
+  ];
+
+  const RESCUE_NEGATIVE = [
+    // 本人が歌った動画ではないもの
+    /(歌|うた|唄)って(もら|くれ|ほし|欲し)/,
+    /巡回|xfd|クロスフェード|切り抜き|並べて/,
+    /メドレー|ランキング|まとめ|音源|講座|配布|予告|歌詞|ニコカラ|(on|off) ?vocal/,
+    // 合成音声・MMD など
+    /mmd|人力|utau|vocaloid|neutrino|synth|voiceroid|ボイスロイド|a\.i\.voice|合成音声|nnsvs|voicevox/,
+  ];
+
+  function rescueByKeyword(normalizedTitle) {
+    if (RESCUE_NEGATIVE.some((re) => re.test(normalizedTitle))) return false;
+    return RESCUE_POSITIVE.some((re) => re.test(normalizedTitle));
+  }
+
+  // 歌ってみたと判定した根拠を返す。歌ってみたでなければ null。
+  function judgeTitle(normalizedTitle) {
+    if (classifyWithModel(normalizedTitle)) return "モデル";
+    if (rescueByKeyword(normalizedTitle)) return "キーワード";
+    return null;
+  }
 
   function buildChildrenApiUrl(rootId, { offset = 0, limit = DEFAULT_CHILDREN_LIMIT } = {}) {
     return `https://public-api.commons.nicovideo.jp/v1/tree/${encodeURIComponent(rootId)}/relatives/children?_offset=${offset}&_limit=${limit}&with_meta=1&_sort=-id&only_mine=0`;
@@ -301,8 +340,8 @@
           return null;
         }
 
-        const isUtaMita = classifyWithModel(title);
-        if (!isUtaMita) {
+        const judgedBy = judgeTitle(title);
+        if (!judgedBy) {
           dbg(0, `[${idx}] Skip: not utaite (classification result: false)`);
           return null;
         }
@@ -312,8 +351,8 @@
           return null;
         }
 
-        dbg(1, `[${idx}] MATCHED: ${title}`);
-        return { title, userId, url };
+        dbg(1, `[${idx}] MATCHED (${judgedBy}): ${title}`);
+        return { title, userId, url, judgedBy };
       })
       .filter(Boolean);
 
@@ -321,16 +360,28 @@
     return results;
   }
 
+  function toTsvCell(value) {
+    const cell = String(value ?? "").replace(/[\t\r\n]+/g, " ");
+    // スプレッドシートに貼ったとき数式として解釈されないようにする
+    return /^[=+]/.test(cell) ? `'${cell}` : cell;
+  }
+
   function buildTsv(candidates, userMap) {
-    const header = ["タイトル", "投稿者", "URL"].join("\t");
+    // key・score・comments は聴き比べのときに手で埋める列
+    const header = ["タイトル", "投稿者", "URL", "判定", "key", "score", "comments"].join("\t");
     const lines = candidates.map((x) => {
       const owner = userMap.get(x.userId) ?? String(x.userId ?? "");
-      return [x.title, owner, x.url].join("\t");
+      return [x.title, owner, x.url, x.judgedBy, "", "", ""].map(toTsvCell).join("\t");
     });
     return [header, ...lines].join("\n");
   }
 
   async function copyToClipboard(text) {
+    // 取得に時間がかかってクリックの権限が切れていても書き込めるよう、GM_setClipboard を優先する
+    if (typeof GM_setClipboard === "function") {
+      GM_setClipboard(text, "text");
+      return true;
+    }
     try {
       await navigator.clipboard.writeText(text);
       return true;
@@ -529,9 +580,11 @@
       flexWrap: "wrap",
     });
 
+    const sheetBtn = makeButton("コピーしてシートを開く");
     const copyBtn = makeButton("コピー");
     const downloadBtn = makeButton("ダウンロード");
 
+    row.appendChild(sheetBtn);
     row.appendChild(copyBtn);
     row.appendChild(downloadBtn);
 
@@ -574,6 +627,7 @@
       status,
       miniStatus,
       progressInner,
+      sheetBtn,
       copyBtn,
       downloadBtn,
       setOpen,
@@ -581,12 +635,11 @@
   }
 
   function setUiBusy(ui, busy) {
-    ui.copyBtn.disabled = busy;
-    ui.downloadBtn.disabled = busy;
-    ui.copyBtn.style.opacity = busy ? "0.6" : "1";
-    ui.downloadBtn.style.opacity = busy ? "0.6" : "1";
-    ui.copyBtn.style.cursor = busy ? "default" : "pointer";
-    ui.downloadBtn.style.cursor = busy ? "default" : "pointer";
+    for (const btn of [ui.sheetBtn, ui.copyBtn, ui.downloadBtn]) {
+      btn.disabled = busy;
+      btn.style.opacity = busy ? "0.6" : "1";
+      btn.style.cursor = busy ? "default" : "pointer";
+    }
   }
 
   function updateProgressBar(ui, phaseState) {
@@ -663,6 +716,7 @@
         filename,
         childrenCount: children.length,
         candidatesCount: candidates.length,
+        rescuedCount: candidates.filter((x) => x.judgedBy === "キーワード").length,
         userCount: userMap.size,
         lastPhaseState,
       };
@@ -687,10 +741,15 @@
     try {
       const result = await buildTsvForRootId(rootId, ui);
 
-      if (kind === "copy") {
-        await copyToClipboard(result.tsv);
+      if (kind === "copy" || kind === "sheet") {
+        const copied = await copyToClipboard(result.tsv);
+        if (!copied) throw new Error("クリップボードにコピーできませんでした");
+        if (kind === "sheet") {
+          GM_openInTab(NEW_SHEET_URL, { active: true });
+        }
         ui.status.textContent =
-          `コピー完了: ${result.candidatesCount} 件\n` +
+          `コピー完了: ${result.candidatesCount} 件（うちキーワード判定 ${result.rescuedCount} 件）\n` +
+          (kind === "sheet" ? "開いたシートの A1 に貼り付けてください\n" : "") +
           `子作品: ${result.childrenCount} 件、投稿者: ${result.userCount} 件`;
         if (ui.miniStatus) ui.miniStatus.textContent = `コピー完了: ${result.candidatesCount} 件`;
       } else if (kind === "download") {
@@ -725,6 +784,10 @@
     ui.wrap.dataset.ngtkanaChildrenTsv = "wrap";
     ui.status.textContent = `準備完了: ${rootId}`;
     if (ui.miniStatus) ui.miniStatus.textContent = "";
+
+    ui.sheetBtn.addEventListener("click", () => {
+      runAction("sheet", ui);
+    });
 
     ui.copyBtn.addEventListener("click", () => {
       runAction("copy", ui);
